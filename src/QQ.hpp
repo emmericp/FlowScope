@@ -139,10 +139,13 @@ namespace QQ {
 
 namespace QQ {
     double CYCLES_PER_SECOND;
+    uint64_t TIMEOUT_CYCLES = 0;
+    constexpr double STORAGE_TIMEOUT_SEC = 0.3; //!< default bucket hold timeout in seconds
     constexpr size_t huge_page_size = 1024ULL * 1024 * 2; //!< 2 MiB
 
     void init() {
         CYCLES_PER_SECOND = (double) rte_get_tsc_hz();
+        TIMEOUT_CYCLES = static_cast<uint64_t>(STORAGE_TIMEOUT_SEC * CYCLES_PER_SECOND);
     }
 
     //! The struct used to store packets internally.
@@ -170,13 +173,14 @@ namespace QQ {
     
     template<size_t storage_cap>
     struct Storage {
-        explicit Storage(uint8_t* data) : backend(data), current(data) {
+        explicit Storage(uint8_t* data) : backend(data), backend_end(data + storage_cap), current(data) {
             refs.reserve(storage_cap / 64);
         }
 
         Storage& operator=(Storage&& other) noexcept {
             std::swap(m_, other.m_);
             backend = other.backend;
+            backend_end = other.backend_end;
             current = other.current;
             refs = std::move(other.refs);
 
@@ -190,9 +194,9 @@ namespace QQ {
         inline bool store(const uint64_t timestamp, const uint64_t vlan, const uint16_t length,
                           const uint8_t* data) noexcept {
             // TODO: make the actual value depend on the storage cap and/or expected speed
-            auto now = _rdtsc();
-            auto diff = now - acquisition;
-            if (diff > timeout * CYCLES_PER_SECOND) {
+            const auto now = _rdtsc();
+            const auto diff = now - acquisition;
+            if (__builtin_expect(diff > TIMEOUT_CYCLES, 0)) {
 #ifndef NDEBUG
                 std::cout << "Hold time too long: " << std::fixed << diff / CYCLES_PER_SECOND << " s , max: " <<
                 timeout << " s. Returning false" << std::endl;
@@ -200,19 +204,30 @@ namespace QQ {
                 return false;
             }
 
-            // TODO: Alignment on current and/or new_pkt->data
-            size_t space = storage_cap - (current - backend);
-            if (!std::align(alignof(packet_header), sizeof(packet_header) + length, (void*&) current, space))
+            // Align destination pointer up to alignof(packet_header) without std::align overhead
+            const uintptr_t aligned_addr =
+                (reinterpret_cast<uintptr_t>(current) + (alignof(packet_header) - 1)) &
+                ~(alignof(packet_header) - 1);
+            uint8_t* const dst = reinterpret_cast<uint8_t*>(aligned_addr);
+            const size_t total = sizeof(packet_header) + static_cast<size_t>(length);
+            if (__builtin_expect(dst > backend_end || static_cast<size_t>(backend_end - dst) < total, 0))
                 return false;
-            auto new_pkt = new(current) packet_header(timestamp, vlan, length);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            auto* const new_pkt = reinterpret_cast<packet_header*>(dst);
+            const uint64_t hdr0 = (timestamp & 0x0000FFFFFFFFFFFFULL) | ((vlan & 0xFFFULL) << 48);
+            std::memcpy(dst, &hdr0, sizeof(hdr0));
+            new_pkt->len = length;
+#else
+            auto* const new_pkt = new(dst) packet_header(timestamp, vlan, length);
+#endif
             std::memcpy(new_pkt->data, data, length);
             refs.push_back(new_pkt);
-            current += sizeof(packet_header) + length;
+            current = dst + total;
             return true;
         }
 
-        inline const packet_header* operator[](const size_t idx) const {
-            return refs.at(idx);
+        inline const packet_header* operator[](const size_t idx) const noexcept {
+            return refs[idx];
         }
 
         // TODO: test if works
@@ -404,11 +419,12 @@ namespace QQ {
         uint64_t acquisition = 0;
     private:
         const uint8_t* backend;
+        const uint8_t* backend_end;
         uint8_t* current;
         // TODO: can be optimized to store offsets instead of pointers, saving 4 byte/packet
         // (a variant without random access could save even more memory)
         std::vector<packet_header*> refs;
-        constexpr static double timeout = 0.3;  // time in seconds
+        constexpr static double timeout = STORAGE_TIMEOUT_SEC;  // time in seconds
     };
 
     template<size_t num_pages>
@@ -477,7 +493,9 @@ namespace QQ {
     class QQ {
 
     public:
-        QQ(size_t num_buckets): num_buckets(num_buckets) {
+        QQ(size_t num_buckets)
+            : num_buckets(num_buckets),
+              pow2_mask((num_buckets > 0 && (num_buckets & (num_buckets - 1)) == 0) ? (num_buckets - 1) : 0) {
             if ((backend_ = (uint8_t*) mmap(NULL, pages_per_bucket * num_buckets * huge_page_size,
                                             PROT_READ | PROT_WRITE,
                                             MAP_ANONYMOUS | MAP_PRIVATE, -1, 0)) == MAP_FAILED) {
@@ -530,7 +548,7 @@ namespace QQ {
                     std::exit(2);
                 }
 #endif
-                s = storage_in_use.at(head);
+                s = storage_in_use[head];
 #ifndef NDEBUG
                 std::cout << "waiting_enqueue(" << (uint32_t) call_priority << "): head " << head << " -> " << wrap(head+1) << std::endl;
 #endif
@@ -571,7 +589,7 @@ namespace QQ {
             Storage<pages_per_bucket * huge_page_size>* s = nullptr;
             std::unique_lock<std::mutex> lk(mutex_);
             not_full.wait(lk, [&] { return check_priority_no_lock(call_priority) || !full_no_lock(); });
-            s = storage_in_use.at(head);
+            s = storage_in_use[head];
             head = wrap(head + 1);
             ++enqueue_call_counter;
             if (head == tail) {
@@ -596,7 +614,7 @@ namespace QQ {
                 && distance(tail, head) > 8;    // Wait until tail is more than 8 buckets behind head
             }))
                 return nullptr;
-            s = storage_in_use.at(tail);
+            s = storage_in_use[tail];
             tail = wrap(tail + 1);
             ++dequeue_call_counter;
             Ptr<pages_per_bucket> p{*s};
@@ -613,7 +631,7 @@ namespace QQ {
                 return distance(head, tail) < 8 // Wait until head is less than 8 buckets behind tail
                 && distance(tail, head) > 8;    // Wait until tail is more than 8 buckets behind head
             }); // This waits until QQ is full
-            s = storage_in_use.at(tail);
+            s = storage_in_use[tail];
             tail = wrap(tail + 1);
             ++dequeue_call_counter;
             Ptr<pages_per_bucket> p{*s};
@@ -633,7 +651,7 @@ namespace QQ {
             }
             //cv_prio.wait(lk, [&] { return check_priority_no_lock(call_priority); });
             non_empty.wait(lk, [&] { return distance(peek_pos, head) > 8; });
-            s = storage_in_use.at(peek_pos);
+            s = storage_in_use[peek_pos];
             peek_pos = wrap(peek_pos + 1);
             Ptr<pages_per_bucket> p{*s};
             lk.unlock();
@@ -651,7 +669,7 @@ namespace QQ {
                 return distance(peek_pos, head) > 8; // Wait until peek_pos is more than 8 buckets behind head
             }))
                 return nullptr;
-            s = storage_in_use.at(peek_pos);
+            s = storage_in_use[peek_pos];
             peek_pos = wrap(peek_pos + 1);
             auto p = new Ptr<pages_per_bucket>(*s);
             lk.unlock();
@@ -688,10 +706,7 @@ namespace QQ {
         }
 
         inline size_t size() const noexcept {
-            if (head >= tail)
-                return head - tail;
-            else
-                return num_buckets - (tail - head);
+            return distance(tail, head);
         }
         
         inline size_t capacity() const noexcept {
@@ -699,17 +714,15 @@ namespace QQ {
         }
         
         inline size_t distance(const size_t a, const size_t b) const noexcept {
-            if (b >= a)
-                return b - a;
-            else
-                return num_buckets - (a - b);
+            if (pow2_mask != 0)
+                return (b - a) & pow2_mask;
+            return b >= a ? (b - a) : (num_buckets - (a - b));
         }
 
         inline size_t wrap(const size_t value) const noexcept {
-            if (value >= num_buckets)
-                return value - num_buckets;
-            else
-                return value;
+            if (pow2_mask != 0)
+                return value & pow2_mask;
+            return value >= num_buckets ? value - num_buckets : value;
         }
                 
         inline size_t get_enqueue_counter() const noexcept {
@@ -876,6 +889,7 @@ namespace QQ {
         size_t peek_pos;
         uint8_t priority; //!< stores the current priority level of the queue.
         const size_t num_buckets;
+        const size_t pow2_mask;
         std::mutex mutex_;
         std::vector<Storage<pages_per_bucket * huge_page_size>*> storage_in_use;
 
